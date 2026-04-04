@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "Revelix",
+    "slug": "revelix",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#0B0F1A"
+      }
+    },
+    "web": {
+      "bundler": "metro"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "8abca8b0-b306-4cba-96c5-3963b57230f7"
+      }
+    }
+  }
+}
