@@ -7889,6 +7889,10 @@ app.get("/", (_req, res) => {
       "/api/market-advanced",
       "/api/intelligence",
       "/api/billing/create-checkout-session",
+      "/api/billing/create-portal-session",
+      "/api/billing/preview-status",
+      "/api/billing/start-preview",
+      "/api/billing/subscription-status",
       "/api/push/register",
       "/api/push/unregister",
     ],
@@ -7959,6 +7963,152 @@ app.post("/api/billing/create-checkout-session", async (req, res) => {
   } catch (error) {
     console.error("Stripe checkout session error", error);
     return res.status(500).json({ ok: false, error: "Unable to create checkout session" });
+  }
+});
+
+function getSafeOrigin(value) {
+  return typeof value === "string" && /^https?:\/\//i.test(value)
+    ? value.replace(/\/$/, "")
+    : null;
+}
+
+async function findStripeCustomerForUser(user) {
+  if (!stripe || !user?.email) return null;
+
+  const customers = await stripe.customers.list({
+    email: user.email,
+    limit: 20,
+  });
+
+  // Prefer a customer that already has a Revelix subscription. This also
+  // handles customers created by Checkout before the portal was connected.
+  for (const customer of customers.data) {
+    const subscriptions = await stripe.subscriptions.list({
+      customer: customer.id,
+      status: "all",
+      limit: 10,
+    });
+    if (subscriptions.data.some((subscription) =>
+      ["trialing", "active", "past_due", "unpaid"].includes(subscription.status)
+    )) {
+      return customer;
+    }
+  }
+
+  return customers.data[0] || null;
+}
+
+// Opens Stripe's hosted Customer Portal for a signed-in web user.
+app.post("/api/billing/create-portal-session", async (req, res) => {
+  try {
+    if (!stripe) {
+      return res.status(503).json({ ok: false, error: "Stripe is not configured" });
+    }
+
+    const user = await getAuthenticatedSupabaseUser(req);
+    if (!user) {
+      return res.status(401).json({ ok: false, error: "Authentication required" });
+    }
+
+    const customer = await findStripeCustomerForUser(user);
+    if (!customer) {
+      return res.status(404).json({ ok: false, error: "No Stripe customer found for this account" });
+    }
+
+    const origin = getSafeOrigin(req.body?.origin);
+    const returnUrl = origin || STRIPE_SUCCESS_URL.replace(/\/\?[^?]*$/, "");
+    const portal = await stripe.billingPortal.sessions.create({
+      customer: customer.id,
+      return_url: returnUrl,
+    });
+
+    return res.json({ ok: true, portalUrl: portal.url });
+  } catch (error) {
+    console.error("Stripe portal session error", error);
+    return res.status(500).json({ ok: false, error: "Unable to create customer portal session" });
+  }
+});
+
+async function getPreviewResponse(user) {
+  const metadata = user?.user_metadata || {};
+  const expiresAt = metadata.revelix_preview_expires_at || null;
+  const expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
+  const remainingSeconds = Number.isFinite(expiresMs)
+    ? Math.max(0, Math.ceil((expiresMs - Date.now()) / 1000))
+    : 0;
+  return {
+    active: remainingSeconds > 0,
+    used: metadata.revelix_preview_used === true,
+    expiresAt,
+    remainingSeconds,
+  };
+}
+
+app.get("/api/billing/preview-status", async (req, res) => {
+  try {
+    const user = await getAuthenticatedSupabaseUser(req);
+    if (!user) return res.status(401).json({ ok: false, error: "Authentication required" });
+    return res.json(await getPreviewResponse(user));
+  } catch (error) {
+    console.error("Preview status error", error);
+    return res.status(500).json({ ok: false, error: "Unable to read preview status" });
+  }
+});
+
+app.post("/api/billing/start-preview", async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ ok: false, error: "Supabase is not configured" });
+    }
+
+    const user = await getAuthenticatedSupabaseUser(req);
+    if (!user) return res.status(401).json({ ok: false, error: "Authentication required" });
+
+    const current = await getPreviewResponse(user);
+    if (current.active) return res.json(current);
+    if (current.used) {
+      return res.status(409).json({ ok: false, error: "Preview already used", ...current });
+    }
+
+    const startedAt = new Date();
+    const expiresAt = new Date(startedAt.getTime() + 10 * 60 * 1000);
+    const metadata = {
+      ...(user.user_metadata || {}),
+      revelix_preview_used: true,
+      revelix_preview_started_at: startedAt.toISOString(),
+      revelix_preview_expires_at: expiresAt.toISOString(),
+    };
+
+    const { data: updated, error } = await supabase.auth.admin.updateUserById(user.id, {
+      user_metadata: metadata,
+    });
+    if (error || !updated?.user) throw error || new Error("Unable to save preview state");
+    return res.json(await getPreviewResponse(updated.user));
+  } catch (error) {
+    console.error("Start preview error", error);
+    return res.status(500).json({ ok: false, error: "Unable to start preview" });
+  }
+});
+
+app.get("/api/billing/subscription-status", async (req, res) => {
+  try {
+    if (!stripe) return res.status(503).json({ ok: false, error: "Stripe is not configured" });
+    const user = await getAuthenticatedSupabaseUser(req);
+    if (!user) return res.status(401).json({ ok: false, error: "Authentication required" });
+    const customer = await findStripeCustomerForUser(user);
+    if (!customer) return res.json({ active: false });
+    const subscriptions = await stripe.subscriptions.list({
+      customer: customer.id,
+      status: "all",
+      limit: 20,
+    });
+    const active = subscriptions.data.some((subscription) =>
+      ["trialing", "active", "past_due", "unpaid"].includes(subscription.status)
+    );
+    return res.json({ active });
+  } catch (error) {
+    console.error("Subscription status error", error);
+    return res.status(500).json({ ok: false, error: "Unable to read subscription status" });
   }
 });
 
