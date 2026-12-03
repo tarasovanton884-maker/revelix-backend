@@ -3176,48 +3176,13 @@ function buildDashboardFinalSignal(metrics) {
         ? "Accumulating"
         : "Distributing";
 
-  const structurallyCheap =
-    rangePos30 <= 28 &&
-    fearGreedValue <= 42 &&
-    rangePos90 < 68;
-
-  // Undervalued should be a high-quality macro/value read, not just "lower part
-  // of the recent range". This prevents Fair Value <-> Undervalued flips when
-  // price is similar but structure is only mixed or not yet confirmed.
-  const deepDiscountZone =
-    rangePos30 <= 18 &&
-    rangePos90 < 55 &&
-    fearGreedValue <= 35;
-
-  const confirmedValueZone =
-    rangePos30 <= 24 &&
-    rangePos90 < 58 &&
-    fearGreedValue <= 38 &&
-    holderBehavior === "Accumulating" &&
-    (structure.liquidity === "Supportive" || structure.liquidity === "Strong") &&
-    (structure.trend === "Recovery" || structure.trend === "Range") &&
-    structure.volatility !== "High";
-
-  const capitulationValueZone =
-    rangePos30 <= 16 &&
-    rangePos90 < 60 &&
-    fearGreedValue <= 30 &&
-    perf30d <= -6 &&
-    structure.liquidity !== "Thin";
-
+  // Dashboard valuation is deliberately independent from entry-risk and
+  // downside-pressure filters.  A cheap price must not be relabelled Fair
+  // Value merely because the market is still weak.
   const undervaluedCandidate =
-    structurallyCheap &&
-    (deepDiscountZone || confirmedValueZone || capitulationValueZone);
-
-  const disqualifiedUndervalued =
-    holderBehavior === "Distributing" ||
-    structure.trend === "Bearish" ||
-    structure.trend === "Weakening" ||
-    structure.liquidity === "Thin" ||
-    (structure.volatility === "High" && change24h <= 0) ||
-    (perf30d <= -4 && change24h <= 0) ||
-    (cyclePosition === "Late Cycle" && holderBehavior !== "Accumulating" && structure.liquidity !== "Strong") ||
-    (cyclePosition === "Mid Cycle" && structure.liquidity === "Neutral" && structure.trend !== "Recovery");
+    rangePos30 <= 20 &&
+    rangePos90 <= 40 &&
+    fearGreedValue <= 20;
 
   const overheatedZone =
     rangePos30 >= 74 ||
@@ -3225,7 +3190,7 @@ function buildDashboardFinalSignal(metrics) {
     fearGreedValue >= 72;
 
   const marketState =
-    undervaluedCandidate && !disqualifiedUndervalued
+    undervaluedCandidate
       ? "Undervalued"
       : overheatedZone
         ? "Overheated"
@@ -3699,7 +3664,7 @@ function getValueContext(currentZone) {
     }
     return { label: "Neutral", color: "#f5b942" };
 }
-function getCyclePhase(price, yearlyHigh, yearlyLow, ath, drawdown, ma200w, currentZone, perf30d, perf90d) {
+function getCyclePhase(price, yearlyHigh, yearlyLow, ath, drawdown, ma200w, currentZone, perf30d, perf90d, dailyCloses = [], dailyLows = []) {
     if (![price, yearlyHigh, yearlyLow, ath, drawdown, ma200w, perf30d, perf90d].every(Number.isFinite) || yearlyHigh <= yearlyLow || price <= 0) {
         return {
             phase: "Consolidation",
@@ -3713,6 +3678,27 @@ function getCyclePhase(price, yearlyHigh, yearlyLow, ath, drawdown, ma200w, curr
     const distanceFromHighPct = yearlyHigh > 0 ? ((yearlyHigh - price) / yearlyHigh) * 100 : 0;
     const maDiffPct = ma200w > 0 ? ((price - ma200w) / ma200w) * 100 : 0;
     const athDrawdownAbs = Math.abs(drawdown);
+    const recentLows = Array.isArray(dailyLows) ? dailyLows.slice(-14).filter(Number.isFinite) : [];
+    const priorLows = Array.isArray(dailyLows) ? dailyLows.slice(-28, -14).filter(Number.isFinite) : [];
+    const recentLow = recentLows.length ? Math.min(...recentLows) : null;
+    const priorLow = priorLows.length ? Math.min(...priorLows) : null;
+    const reboundFromRecentLow = Number.isFinite(recentLow) && recentLow > 0
+        ? ((price - recentLow) / recentLow) * 100
+        : 0;
+    const noNewLowAcrossRecentCloses = recentLows.length >= 3
+        ? Math.min(...recentLows.slice(-3)) >= recentLow * 0.995
+        : false;
+    const higherLowStructure = Number.isFinite(recentLow) && Number.isFinite(priorLow)
+        ? recentLow >= priorLow * 0.995
+        : false;
+    const recentClosesHeld = Array.isArray(dailyCloses) && dailyCloses.length >= 3 && Number.isFinite(recentLow)
+        ? dailyCloses.slice(-3).every((close) => Number.isFinite(close) && close >= recentLow * 1.03)
+        : false;
+    const macroBottomStructureConfirmed =
+        reboundFromRecentLow >= 6 &&
+        noNewLowAcrossRecentCloses &&
+        higherLowStructure &&
+        recentClosesHeld;
     let peakScore = 0;
     let firstSellScore = 0;
     let consolidationScore = 0;
@@ -3758,6 +3744,11 @@ function getCyclePhase(price, yearlyHigh, yearlyLow, ath, drawdown, ma200w, curr
     macroBottomScore += position < 0.20 ? 1.6 : position < 0.28 ? 0.8 : 0;
     macroBottomScore += perf90d < 5 ? 1.1 : 0;
     macroBottomScore += perf30d > -6 && perf30d < 4 ? 1 : 0;
+    // Deep value and drawdown alone are not enough for a macro-bottom label.
+    // Require a meaningful rebound plus a daily higher-low structure first.
+    if (!macroBottomStructureConfirmed) {
+        macroBottomScore -= 6;
+    }
     if (athDrawdownAbs < 55) {
         macroBottomScore -= 2.4;
     }
@@ -3915,7 +3906,7 @@ function getRecoveryStatus(price, ma200w, perf30d, perf90d) {
         note: "Recovery evidence is mixed and not yet strong enough for a higher-conviction interpretation.",
     };
 }
-function getPhaseStage(phase, drawdown, price, yearlyHigh, ma200w, perf30d, perf90d) {
+function getPhaseStage(phase, drawdown, price, yearlyHigh, ma200w, perf30d, perf90d, dailyCloses = [], dailyLows = []) {
     const fromHigh = yearlyHigh > 0 ? (yearlyHigh - price) / yearlyHigh : 0;
     const maRatio = ma200w > 0 ? price / ma200w : 1;
     const ddAbs = Math.abs(drawdown);
@@ -3926,6 +3917,29 @@ function getPhaseStage(phase, drawdown, price, yearlyHigh, ma200w, perf30d, perf
         return "Established Bottom";
     }
     if (phase === "Second Sell-Off") {
+        // Keep the macro phase in Second Sell-Off while allowing the stage to
+        // acknowledge an early rebound.  This avoids calling a confirmed
+        // bottom after one green candle, but also avoids leaving the market in
+        // Late Capitulation after downside momentum has clearly eased.
+        const maRecoveryRatio = ma200w > 0 ? price / ma200w : 1;
+        const recentLows = Array.isArray(dailyLows) ? dailyLows.slice(-14).filter(Number.isFinite) : [];
+        const recentLow = recentLows.length ? Math.min(...recentLows) : null;
+        const reboundFromRecentLow = Number.isFinite(recentLow) && recentLow > 0
+            ? ((price - recentLow) / recentLow) * 100
+            : 0;
+        const noNewLow = recentLows.length >= 3
+            ? Math.min(...recentLows.slice(-3)) >= recentLow * 0.995
+            : false;
+        const bottomingAttempt =
+            perf30d >= -8 &&
+            perf90d < 5 &&
+            maRecoveryRatio < 1.05 &&
+            reboundFromRecentLow >= 3 &&
+            noNewLow;
+
+        if (bottomingAttempt) {
+            return "Bottoming Attempt";
+        }
         if (perf30d < -10 && fromHigh > 0.35) {
             return "Late Capitulation";
         }
@@ -4022,6 +4036,13 @@ function getPhaseOutlook(phase, recovery, stage, confidence = "Low") {
     }
 
     if (phase === "Second Sell-Off") {
+        if (stage === "Bottoming Attempt") {
+            return {
+                label: "Bottoming attempt",
+                color: "#f5b942",
+                note: "Short-term downside pressure is easing and an early base may be developing, but the market remains in the Second Sell-Off and a durable bottom is not confirmed.",
+            };
+        }
         if (stage === "Late Capitulation") {
             return {
                 label: "Capitulation risk",
@@ -4636,10 +4657,22 @@ function buildMarketCyclePayload(data) {
     ma200w,
     currentZone,
     perf30d,
-    perf90d
+    perf90d,
+    dailyCloses,
+    dailyLows
   );
   const recoveryStatus = getRecoveryStatus(price, ma200w, perf30d, perf90d);
-  const phaseStage = getPhaseStage(cyclePhase.phase, drawdown, price, yearlyHigh, ma200w, perf30d, perf90d);
+  const phaseStage = getPhaseStage(
+    cyclePhase.phase,
+    drawdown,
+    price,
+    yearlyHigh,
+    ma200w,
+    perf30d,
+    perf90d,
+    dailyCloses,
+    dailyLows
+  );
   const phaseOutlook = getPhaseOutlook(
     cyclePhase.phase,
     recoveryStatus.label,
