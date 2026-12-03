@@ -4603,6 +4603,8 @@ function buildMarketCyclePayload(data) {
   const strongValueUpper = number(data?.strongValueUpper, null);
   const perf30d = number(data?.perf30d, null);
   const perf90d = number(data?.perf90d, null);
+  const dailyCloses = Array.isArray(data?.dailyCloses) ? data.dailyCloses : [];
+  const dailyLows = Array.isArray(data?.dailyLows) ? data.dailyLows : [];
 
   if (
     !Number.isFinite(price) ||
@@ -7057,6 +7059,8 @@ const dataHealth = getDataHealth([
     h4Klines: h4,
     perf30d: percentChange(price, prev30d),
     perf90d: percentChange(price, prev90d),
+    dailyCloses,
+    dailyLows,
   });
 
   return {
