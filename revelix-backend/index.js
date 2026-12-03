@@ -5293,6 +5293,9 @@ function getDcaSupportReaction(h4Klines, supportLevel, atr14Pct) {
   // It must never confirm a support reaction or reclaim before the candle has
   // actually closed.
   const hasCloseTimes = h4Klines.some((candle) => Number.isFinite(number(candle?.[6], null)));
+  const activeSource = hasCloseTimes
+    ? h4Klines.filter((candle) => number(candle?.[6], null) > Date.now())
+    : h4Klines.slice(-1);
   const closedSource = hasCloseTimes
     ? h4Klines.filter((candle) => number(candle?.[6], null) <= Date.now())
     : h4Klines.slice(0, -1);
@@ -5352,12 +5355,34 @@ function getDcaSupportReaction(h4Klines, supportLevel, atr14Pct) {
     recentSweep
   );
 
+  // The live 4H candle cannot confirm a break or a reclaim, but its wick still
+  // means that the support is actively being tested. Keep that state separate
+  // so a live sweep is not rendered as "Not yet tested".
+  const activeCandleTested = activeSource.some((candle) => {
+    const low = number(candle?.[3], null);
+    const high = number(candle?.[2], null);
+    return Number.isFinite(low) && Number.isFinite(high) &&
+      low <= supportLevel * (1 + testTolerancePct / 100) &&
+      high >= supportLevel * (1 - testTolerancePct / 100);
+  });
+
   return {
-    label: broken ? "Broken" : sweptAndReclaimed ? "Swept and reclaimed" : positive ? "Held with reaction" : held ? "Held" : "Not yet tested",
+    label: broken
+      ? "Broken"
+      : sweptAndReclaimed
+        ? "Swept and reclaimed"
+        : positive
+          ? "Held with reaction"
+          : held
+            ? "Held"
+            : activeCandleTested
+              ? "Being tested"
+              : "Not yet tested",
     held,
     broken,
     positive,
     sweptAndReclaimed,
+    activeCandleTested,
   };
 }
 
@@ -5943,6 +5968,9 @@ function buildDcaOpportunity({
     Number.isFinite(price) &&
     price <= structuralSupportLevel * (1 - hardDisplacementPct / 100);
   const supportBreakInvalidated = hardSupportDisplacement || displayedSupportHardDisplacement;
+  const activeSupportTest = supportReaction.activeCandleTested === true &&
+    !supportReaction.broken &&
+    !supportBreakInvalidated;
   // A new anchor is not an immediate buy signal. The support must first show
   // that it is holding on completed candles; a positive-pressure label is not
   // required yet for the conservative Small DCA state.
@@ -6017,6 +6045,22 @@ function buildDcaOpportunity({
   // buy zone and not yet a confirmed break. Keep the old anchor and pause new
   // entries until price either reclaims it (then Small DCA can return after
   // the normal reaction checks) or closes decisively below it.
+  // If price has already reclaimed the level inside the still-forming candle,
+  // keep the same protective Pause state. Do not call the support untested or
+  // create a fresh DCA entry before the live test has resolved.
+  if (activeSupportTest) {
+    return decorateDca({
+      ...base,
+      status: "Pause DCA",
+      intro: "Support is being tested after a live move through the zone.",
+      action: "Pause new DCA entries while this support test is active. Keep the next tranche in reserve until the zone proves it can hold.",
+      rationale: previousSupportLevelText
+        ? `The current move has touched support at ${previousSupportLevelText}. That is active pressure on the zone, not a confirmed breakdown.`
+        : "The current move has touched the active support. That is active pressure on the zone, not a confirmed breakdown.",
+      watch: "A clear hold and reclaim of the zone, or a confirmed move below it that establishes the next lower support.",
+    });
+  }
+
   if (priceBelowSupport && !supportReaction.broken && !supportBreakInvalidated) {
     return decorateDca({
       ...base,
