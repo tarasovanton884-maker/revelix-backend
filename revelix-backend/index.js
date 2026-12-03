@@ -5369,14 +5369,14 @@ function getDcaSupportReaction(h4Klines, supportLevel, atr14Pct) {
   return {
     label: broken
       ? "Broken"
-      : sweptAndReclaimed
-        ? "Swept and reclaimed"
-        : positive
-          ? "Held with reaction"
-          : held
-            ? "Held"
-            : activeCandleTested
-              ? "Being tested"
+      : activeCandleTested
+        ? "Being tested"
+        : sweptAndReclaimed
+          ? "Swept and reclaimed"
+          : positive
+            ? "Held with reaction"
+            : held
+              ? "Held"
               : "Not yet tested",
     held,
     broken,
