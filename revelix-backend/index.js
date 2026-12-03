@@ -7,7 +7,7 @@ const path = require("path");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const BACKEND_BUILD = "v38-dca-status-order";
+const BACKEND_BUILD = "v42-dca-reclaim-state-machine";
 
 console.log(`[BUILD] ${BACKEND_BUILD}`);
 
@@ -106,6 +106,29 @@ const DCA_MAX_DEEP_ENTRY_DISTANCE_PCT = 5.0;
 // fresh support by itself. Two percent is intentionally used here only for
 // re-anchoring, not for reclaiming an existing support.
 const DCA_MIN_REANCHOR_DISTANCE_PCT = 2.0;
+
+// A reclaim is a live state transition, not a candle-close confirmation.
+// Once a recent candle has actually touched the active support and live price
+// is back above it, the system may restore a tactical DCA read immediately.
+// This is deliberately capped to the deep-zone window so an old support
+// cannot be revived weeks later after a completely different move.
+function hasRecentDcaSupportReclaim(h4Klines, supportLevel, price, atr14Pct) {
+  if (!Array.isArray(h4Klines) || !h4Klines.length ||
+      !Number.isFinite(supportLevel) || supportLevel <= 0 ||
+      !Number.isFinite(price) || price < supportLevel) return false;
+  const safeAtr = Number.isFinite(atr14Pct) && atr14Pct > 0 ? atr14Pct : 2.5;
+  const touchTolerancePct = Math.max(safeAtr * 0.45, 0.9);
+  const recent = h4Klines.slice(-4).map((candle) => ({
+    high: number(candle?.[2], null),
+    low: number(candle?.[3], null),
+  })).filter((candle) => Number.isFinite(candle.high) && Number.isFinite(candle.low));
+  const touched = recent.some((candle) =>
+    candle.low <= supportLevel * (1 + touchTolerancePct / 100) &&
+    candle.high >= supportLevel * (1 - touchTolerancePct / 100)
+  );
+  const distancePct = ((price - supportLevel) / price) * 100;
+  return touched && distancePct <= DCA_MAX_DEEP_ENTRY_DISTANCE_PCT;
+}
 
 // User-facing endpoints should not wait indefinitely for a stale snapshot to
 // refresh. Give a refresh a short chance to finish; if an upstream is slow,
@@ -5155,7 +5178,8 @@ function getStructuralDcaSupport(h4Klines, price, atr14Pct, fallbackLevel) {
   if (!Array.isArray(h4Klines) || !h4Klines.length || !Number.isFinite(price) || price <= 0) {
     // A stale/failed candle fetch must never resurrect an expired persisted
     // anchor through the liquidity fallback.
-    if (Number.isFinite(previousLevel) && isDcaAnchorExpired(price, previousLevel)) {
+    if (Number.isFinite(previousLevel) && isDcaAnchorExpired(price, previousLevel) &&
+        !hasRecentDcaSupportReclaim(h4Klines, previousLevel, price, atr14Pct)) {
       DCA_STATE.stableSupportLevel = null;
       DCA_STATE.stableSupportAnchorPrice = null;
       return null;
@@ -5179,7 +5203,8 @@ function getStructuralDcaSupport(h4Klines, price, atr14Pct, fallbackLevel) {
 
   if (candles.length < 5) {
     // Do not let an incomplete candle snapshot revive an expired support.
-    if (Number.isFinite(previousLevel) && isDcaAnchorExpired(price, previousLevel)) {
+    if (Number.isFinite(previousLevel) && isDcaAnchorExpired(price, previousLevel) &&
+        !hasRecentDcaSupportReclaim(h4Klines, previousLevel, price, atr14Pct)) {
       DCA_STATE.stableSupportLevel = null;
       DCA_STATE.stableSupportAnchorPrice = null;
       return null;
@@ -5235,7 +5260,8 @@ function getStructuralDcaSupport(h4Klines, price, atr14Pct, fallbackLevel) {
     // macro structure is already Strong/Core but reaction or pressure is not
     // strong enough for promotion. Preserve the deeper structural anchor in
     // that case instead of treating it like a short-lived tactical level.
-    const anchorExpired = isDcaAnchorExpired(price, previousLevel);
+    const anchorExpired = isDcaAnchorExpired(price, previousLevel) &&
+      !hasRecentDcaSupportReclaim(h4Klines, previousLevel, price, atr14Pct);
 
     if (!previousReaction.broken && !hardDisplacement && supportWasMeaningfulWhenSelected && !anchorExpired) {
       return previousLevel;
@@ -5293,9 +5319,6 @@ function getDcaSupportReaction(h4Klines, supportLevel, atr14Pct) {
   // It must never confirm a support reaction or reclaim before the candle has
   // actually closed.
   const hasCloseTimes = h4Klines.some((candle) => Number.isFinite(number(candle?.[6], null)));
-  const activeSource = hasCloseTimes
-    ? h4Klines.filter((candle) => number(candle?.[6], null) > Date.now())
-    : h4Klines.slice(-1);
   const closedSource = hasCloseTimes
     ? h4Klines.filter((candle) => number(candle?.[6], null) <= Date.now())
     : h4Klines.slice(0, -1);
@@ -5355,40 +5378,19 @@ function getDcaSupportReaction(h4Klines, supportLevel, atr14Pct) {
     recentSweep
   );
 
-  // The live 4H candle cannot confirm a break or a reclaim, but its wick still
-  // means that the support is actively being tested. Keep that state separate
-  // so a live sweep is not rendered as "Not yet tested".
-  const activeCandleTested = activeSource.some((candle) => {
-    const low = number(candle?.[3], null);
-    const high = number(candle?.[2], null);
-    return Number.isFinite(low) && Number.isFinite(high) &&
-      low <= supportLevel * (1 + testTolerancePct / 100) &&
-      high >= supportLevel * (1 - testTolerancePct / 100);
-  });
-
   return {
-    label: broken
-      ? "Broken"
-      : activeCandleTested
-        ? "Being tested"
-        : sweptAndReclaimed
-          ? "Swept and reclaimed"
-          : positive
-            ? "Held with reaction"
-            : held
-              ? "Held"
-              : "Not yet tested",
+    label: broken ? "Broken" : sweptAndReclaimed ? "Swept and reclaimed" : positive ? "Held with reaction" : held ? "Held" : "Not yet tested",
     held,
     broken,
     positive,
     sweptAndReclaimed,
-    activeCandleTested,
   };
 }
 
 // A fast liquidation can reverse before a normal pivot is visible. In that
-// case expose a strictly tactical, small-only candidate from completed 4H
-// candles. It is deliberately not treated as confirmed structural support.
+// case expose a strictly tactical, small-only candidate from recent 4H data
+// (including the live forming candle). It is deliberately not treated as
+// confirmed structural support.
 function getFastSelloffReboundCandidate(h4Klines, price, atr14Pct) {
   if (!Array.isArray(h4Klines) || !Number.isFinite(price) || price <= 0) return null;
 
@@ -5402,6 +5404,22 @@ function getFastSelloffReboundCandidate(h4Klines, price, atr14Pct) {
     low: number(candle[3], null),
     close: number(candle[4], null),
   })).filter((candle) => [candle.open, candle.high, candle.low, candle.close].every((value) => Number.isFinite(value) && value > 0));
+  // A fast bounce is intentionally allowed to activate before the current
+  // 4H candle closes. Include the forming candle as a live observation, but
+  // never use it to mark a structural support as confirmed.
+  const lastRaw = h4Klines[h4Klines.length - 1];
+  const lastCloseTime = number(lastRaw?.[6], null);
+  const forming = lastRaw && (!hasCloseTimes || (Number.isFinite(lastCloseTime) && lastCloseTime > Date.now()))
+    ? {
+        open: number(lastRaw[1], null),
+        high: Math.max(number(lastRaw[2], 0), price),
+        low: number(lastRaw[3], null),
+        close: price,
+      }
+    : null;
+  if (forming && [forming.open, forming.high, forming.low, forming.close].every((value) => Number.isFinite(value) && value > 0)) {
+    candles.push(forming);
+  }
   if (candles.length < 4) return null;
 
   const safeAtr = Number.isFinite(atr14Pct) && atr14Pct > 0 ? atr14Pct : 2.5;
@@ -5423,7 +5441,11 @@ function getFastSelloffReboundCandidate(h4Klines, price, atr14Pct) {
 
   const reactionCandle = recent.slice(lowIndex + 1).some((candle) => (
     candle.close > candle.open && candle.close > lowCandle.close
-  ));
+  )) || (
+    lowIndex === recent.length - 1 &&
+    price > lowCandle.open &&
+    reboundPct >= minReboundPct
+  );
   if (!reactionCandle) return null;
 
   // Prefer the candle-body low over the wick so the provisional level is not
@@ -5614,7 +5636,11 @@ function stabilizeDcaOpportunity(candidate) {
   const sameSupportAnchor =
     Number.isFinite(stableSupport) &&
     Number.isFinite(candidateSupport) &&
-    Math.abs((candidateSupport - stableSupport) / stableSupport) <= 0.0025;
+    // Keep the stabilizer's definition of "same zone" aligned with the
+    // structural re-anchor threshold. A 0.25% tolerance treated tiny support
+    // recalculations as new zones and reset the state on ordinary ticks.
+    Math.abs((candidateSupport - stableSupport) / stableSupport) <=
+      Math.max(0.01, DCA_MIN_REANCHOR_DISTANCE_PCT / 100);
   const supportAnchorChanged =
     Number.isFinite(stableSupport) &&
     Number.isFinite(candidateSupport) &&
@@ -5645,10 +5671,43 @@ function stabilizeDcaOpportunity(candidate) {
     };
   };
 
+  const keepStableStatus = (result) => ({
+    ...preserveReactionFields(result),
+    status: DCA_STATE.stableResult.status,
+    intro: DCA_STATE.stableResult.intro,
+    action: DCA_STATE.stableResult.action,
+    rationale: DCA_STATE.stableResult.rationale,
+    watch: DCA_STATE.stableResult.watch,
+    presentation: getDcaPresentation(
+      DCA_STATE.stableResult.status,
+      result.supportReaction,
+      result.entryContext
+    ),
+  });
+
   if (candidateStatus === DCA_STATE.stableStatus) {
     // Keep all current levels and explanations fresh while the status itself
     // remains stable.
     DCA_STATE.stableResult = preserveReactionFields(candidate);
+    DCA_STATE.pendingStatus = null;
+    DCA_STATE.pendingStatusCount = 0;
+    DCA_STATE.pendingStatusSinceAt = 0;
+    writePersistentDcaState(now);
+    return DCA_STATE.stableResult;
+  }
+
+  const candidateInvalidation = candidate.supportReaction === "Broken" ||
+    candidate.hardSupportInvalidated === true;
+  // A neutral Wait read must not become Pause merely because one live tick
+  // moved below the anchor. Pause is reserved for an already-earned DCA tier
+  // or a confirmed invalidation; otherwise this branch caused Wait/Pause
+  // flicker on every refresh around support.
+  if (
+    DCA_STATE.stableStatus === "Wait for DCA zone" &&
+    candidateStatus === "Pause DCA" &&
+    !candidateInvalidation
+  ) {
+    DCA_STATE.stableResult = keepStableStatus(candidate);
     DCA_STATE.pendingStatus = null;
     DCA_STATE.pendingStatusCount = 0;
     DCA_STATE.pendingStatusSinceAt = 0;
@@ -5729,12 +5788,20 @@ function stabilizeDcaOpportunity(candidate) {
   const confirmedBreak = candidate.supportReaction === "Broken" ||
     candidate.hardSupportInvalidated === true ||
     candidate.dcaZoneExpired === true;
+  // A completed-candle liquidation rebound is already a concrete, positive
+  // transition. Do not hold it behind the ordinary two-snapshot/30-second
+  // debounce: that debounce is what made a real bounce stay stuck on the
+  // previous "Wait for DCA zone" card until the entry window had passed.
+  const immediateRebound = (
+    candidate.reboundActivation === true ||
+    candidate.reclaimActivation === true
+  ) && candidateStatus === "Small DCA";
   const enoughSnapshots = DCA_STATE.pendingStatusCount >= DCA_STATUS_CONFIRMATION_SNAPSHOTS;
 
   const dwellElapsed = !DCA_STATE.pendingStatusSinceAt ||
     now - DCA_STATE.pendingStatusSinceAt >= DCA_STATUS_MIN_DWELL_MS;
 
-  if (confirmedBreak || (enoughSnapshots && dwellElapsed)) {
+  if (confirmedBreak || immediateRebound || (enoughSnapshots && dwellElapsed)) {
     DCA_STATE.stableStatus = candidateStatus;
     DCA_STATE.stableResult = candidate;
     DCA_STATE.lastStatusCommitAt = now;
@@ -5851,17 +5918,27 @@ function buildDcaOpportunity({
     Number.isFinite(price) &&
     price <= priorSupportAnchor * (1 - hardDisplacementPct / 100);
   const nearestLiquidity = ladder?.below?.[0] || null;
-  const structuralSupportLevel = getStructuralDcaSupport(
+  let structuralSupportLevel = getStructuralDcaSupport(
     h4Klines,
     price,
     atr14Pct,
     nearestLiquidity?.level
   );
+  // If the old support was touched and live price has reclaimed it, keep that
+  // anchor available for the immediate Small DCA transition. Do not let the
+  // upward-expiry cleanup erase the very zone that just produced the bounce.
+  const liveSupportReclaim = Number.isFinite(priorSupportAnchor) &&
+    hasRecentDcaSupportReclaim(h4Klines, priorSupportAnchor, price, atr14Pct);
+  if (!Number.isFinite(structuralSupportLevel) && liveSupportReclaim) {
+    structuralSupportLevel = priorSupportAnchor;
+    DCA_STATE.stableSupportLevel = priorSupportAnchor;
+  }
   // If the previous anchor has expired upward and no completed-candle
   // replacement was found, do not let the persisted/old result keep the
   // stale support alive. The caller must move to Wait for DCA zone.
   const expiredPreviousAnchor = Number.isFinite(priorSupportAnchor) &&
-    isDcaAnchorExpired(price, priorSupportAnchor);
+    isDcaAnchorExpired(price, priorSupportAnchor) &&
+    !liveSupportReclaim;
   const staleAnchorCleared = expiredPreviousAnchor && !Number.isFinite(structuralSupportLevel);
   const supportAnchorChanged = Number.isFinite(priorSupportAnchor) &&
     Number.isFinite(structuralSupportLevel) &&
@@ -5873,6 +5950,8 @@ function buildDcaOpportunity({
     label: "Confirmed Support",
   } : null;
   const supportReaction = getDcaSupportReaction(h4Klines, structuralSupportLevel, atr14Pct);
+  const activeSupportReclaim = Number.isFinite(structuralSupportLevel) &&
+    hasRecentDcaSupportReclaim(h4Klines, structuralSupportLevel, price, atr14Pct);
   const priceBelowSupport = Boolean(nearestSupport && nearestSupport.distancePct < 0);
   const reclaimedBrokenSupport = supportReaction.broken && !priceBelowSupport;
   const priceBelowSupportDistance = priceBelowSupport
@@ -5907,6 +5986,8 @@ function buildDcaOpportunity({
   const maximumTacticalDistancePct = deepValueTier
     ? Math.min(Math.max(safeAtr * 1.25, 3.0), DCA_MAX_DEEP_ENTRY_DISTANCE_PCT)
     : DCA_MAX_TACTICAL_ENTRY_DISTANCE_PCT;
+  const reclaimEntryWindow = hasValidSupport &&
+    supportDistance <= Math.max(maximumTacticalDistancePct, DCA_MAX_DEEP_ENTRY_DISTANCE_PCT);
   const lowerRange = Number(rangePos30) <= 50;
   const nearSupport = hasValidSupport && supportDistance >= minimumDcaDistancePct && supportDistance <= maximumTacticalDistancePct;
   // A confirmed sweep-and-reclaim can justify a small tactical tranche even
@@ -5953,6 +6034,16 @@ function buildDcaOpportunity({
   // tactical path after a fresh liquidation, including after a restart where
   // the persisted state may not retain the previous-break flag.
   const fastReboundCandidate = getFastSelloffReboundCandidate(h4Klines, price, atr14Pct);
+  const fastReboundAlignedWithSupport = Boolean(
+    fastReboundCandidate &&
+    Number.isFinite(structuralSupportLevel) &&
+    Math.abs((fastReboundCandidate.level - structuralSupportLevel) / structuralSupportLevel) * 100 <=
+      Math.max(1.0, safeAtr * 0.6)
+  );
+  const fastReboundInEntryWindow = Boolean(
+    fastReboundCandidate &&
+    (lowerRange || fastReboundCandidate.distancePct <= DCA_MAX_TACTICAL_REBOUND_DISTANCE_PCT)
+  );
   // A hard displacement is itself enough to invalidate the old anchor. Do
   // not wait for a replacement support to be discovered first: during a fast
   // liquidation the lower structure may not exist yet, and requiring a new
@@ -5968,9 +6059,6 @@ function buildDcaOpportunity({
     Number.isFinite(price) &&
     price <= structuralSupportLevel * (1 - hardDisplacementPct / 100);
   const supportBreakInvalidated = hardSupportDisplacement || displayedSupportHardDisplacement;
-  const activeSupportTest = supportReaction.activeCandleTested === true &&
-    !supportReaction.broken &&
-    !supportBreakInvalidated;
   // A new anchor is not an immediate buy signal. The support must first show
   // that it is holding on completed candles; a positive-pressure label is not
   // required yet for the conservative Small DCA state.
@@ -6045,34 +6133,53 @@ function buildDcaOpportunity({
   // buy zone and not yet a confirmed break. Keep the old anchor and pause new
   // entries until price either reclaims it (then Small DCA can return after
   // the normal reaction checks) or closes decisively below it.
-  // If price has already reclaimed the level inside the still-forming candle,
-  // keep the same protective Pause state. Do not call the support untested or
-  // create a fresh DCA entry before the live test has resolved.
-  if (activeSupportTest) {
-    return decorateDca({
-      ...base,
-      status: "Pause DCA",
-      intro: "Support is being tested after a live move through the zone.",
-      action: "Pause new DCA entries while this support test is active. Keep the next tranche in reserve until the zone proves it can hold.",
-      rationale: previousSupportLevelText
-        ? `The current move has touched support at ${previousSupportLevelText}. That is active pressure on the zone, not a confirmed breakdown.`
-        : "The current move has touched the active support. That is active pressure on the zone, not a confirmed breakdown.",
-      watch: "A clear hold and reclaim of the zone, or a confirmed move below it that establishes the next lower support.",
-    });
-  }
-
   if (priceBelowSupport && !supportReaction.broken && !supportBreakInvalidated) {
+    const stableHasEarnedDcaTier = [
+      "Small DCA",
+      "Confirmed Small DCA",
+      "Strong DCA Zone",
+      "Core Accumulation Zone",
+    ].includes(DCA_STATE.stableStatus);
+    const belowSupportStatus = stableHasEarnedDcaTier ? "Pause DCA" : "Wait for DCA zone";
     return decorateDca({
       ...base,
-      status: "Pause DCA",
+      status: belowSupportStatus,
       intro: previousSupportLevelText
         ? `Price moved below the previous support at ${previousSupportLevelText}, but the break is not confirmed yet.`
         : "Price moved below the active support, but the break is not confirmed yet.",
-      action: "Pause new DCA entries. Wait for a reclaim and confirmed reaction, or for a confirmed break to establish the next lower zone.",
+      action: belowSupportStatus === "Pause DCA"
+        ? "Pause new DCA entries. Wait for a reclaim and confirmed reaction, or for a confirmed break to establish the next lower zone."
+        : "Keep the next tranche in reserve while this support is under review. Wait for a reclaim or a new lower zone before adding.",
       rationale: previousSupportLevelText
         ? `Support at ${previousSupportLevelText} is being tested. A wick or shallow drift below the level does not create a new zone.`
         : "Price is slightly below the active support. The zone remains under review until completed candles confirm either a reclaim or a break.",
       watch: "A completed-candle reclaim above support for a possible Small DCA reset, or two decisive closes below it before moving to a lower zone.",
+    });
+  }
+
+  // Reclaim is actionable immediately. The live price has returned above a
+  // recently tested support, so do not leave the old Pause DCA state blocking
+  // the small tranche until the next 4H candle closes. The support text stays
+  // deliberately cautious because the reclaim is not candle-confirmed yet.
+  if (
+    (liveSupportReclaim || activeSupportReclaim) &&
+    reclaimEntryWindow &&
+    !supportReaction.broken &&
+    !supportBreakInvalidated
+  ) {
+    const reclaimLevelText = `$${Math.round(structuralSupportLevel).toLocaleString("en-US")}`;
+    return decorateDca({
+      ...base,
+      status: "Small DCA",
+      supportReaction: "Being tested",
+      supportDescription: `Support zone at ${reclaimLevelText} is being tested, ${supportDistance.toFixed(1)}% below price.`,
+      supportPricePosition: "Support being tested",
+      entryContext: "Support being tested",
+      reclaimActivation: true,
+      intro: "Price has reclaimed the tested support. A small tactical DCA tranche is available while the zone is still being tested.",
+      action: "A small predefined tranche can be considered. Keep reserve capital available until the reclaim is confirmed and pressure improves.",
+      rationale: `Price returned above support at ${reclaimLevelText} after a live test. The zone is active again, but confirmation is still developing.`,
+      watch: "Whether price holds above the support and confirms the reclaim without renewed downside pressure.",
     });
   }
 
@@ -6081,10 +6188,10 @@ function buildDcaOpportunity({
   // the V-reversal gap without promoting the move to a confirmed/strong zone.
   if (
     fastReboundCandidate &&
-    lowerRange &&
-    !supportReaction.broken &&
+    fastReboundInEntryWindow &&
     !supportBreakInvalidated &&
-    (!hasLocalSupport || previousSelloffInvalidated)
+    (!supportReaction.broken || previousSelloffInvalidated) &&
+    (!hasLocalSupport || previousSelloffInvalidated || fastReboundAlignedWithSupport)
   ) {
     const provisionalLevel = fastReboundCandidate.level;
     return decorateDca({
@@ -6104,6 +6211,8 @@ function buildDcaOpportunity({
       supportPricePosition: "Provisional support below price",
       supportReaction: "Tactical rebound",
       entryContext: "Tactical rebound — limited size",
+      reboundActivation: true,
+      reboundAlignedWithSupport: fastReboundAlignedWithSupport,
       provisionalSupport: true,
       status: "Small DCA",
       intro: "Price has rebounded from a sharp sell-off, but a full structural base is not confirmed yet.",
