@@ -5557,6 +5557,34 @@ function getDcaPresentation(status, supportReaction, entryContext) {
   };
 }
 
+// A Wait state may keep the previous anchor internally for transition logic,
+// but it is not an active support or entry zone. Never expose that stale
+// anchor to the client: the frontend renders lowerZone whenever it exists.
+function sanitizeDcaPresentation(result) {
+  if (!result || result.status !== "Wait for DCA zone") return result;
+
+  return {
+    ...result,
+    lowerZone: null,
+    liquidityZone: null,
+    supportAnchorLevel: undefined,
+    supportDescription: "No active DCA zone is available at the current price.",
+    supportDistancePct: null,
+    supportPricePosition: "No active DCA zone",
+    supportReaction: "Not active",
+    entryContext: "Waiting for DCA zone",
+    intro: "No active DCA zone is available at the current price.",
+    action: "Keep the next tranche in reserve and wait for a new DCA zone before adding.",
+    rationale: "The current price is not inside a confirmed DCA entry zone.",
+    watch: "A new DCA zone forming near price with a clear reaction.",
+    presentation: getDcaPresentation(
+      "Wait for DCA zone",
+      "Not active",
+      "Waiting for DCA zone"
+    ),
+  };
+}
+
 function getDcaSupportDisplay(price, supportLevel, supportReaction) {
   if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(supportLevel) || supportLevel <= 0) {
     return {
@@ -5696,16 +5724,13 @@ function stabilizeDcaOpportunity(candidate) {
     return DCA_STATE.stableResult;
   }
 
-  const candidateInvalidation = candidate.supportReaction === "Broken" ||
-    candidate.hardSupportInvalidated === true;
-  // A neutral Wait read must not become Pause merely because one live tick
-  // moved below the anchor. Pause is reserved for an already-earned DCA tier
-  // or a confirmed invalidation; otherwise this branch caused Wait/Pause
-  // flicker on every refresh around support.
+  // Wait is a terminal no-entry state until a new DCA zone is formed. It must
+  // never transition to Pause, even when the old anchor is invalidated: Pause
+  // is only valid after an earned DCA tier. This prevents the visible
+  // Wait -> Pause -> Wait flicker during the few seconds around a break.
   if (
     DCA_STATE.stableStatus === "Wait for DCA zone" &&
-    candidateStatus === "Pause DCA" &&
-    !candidateInvalidation
+    candidateStatus === "Pause DCA"
   ) {
     DCA_STATE.stableResult = keepStableStatus(candidate);
     DCA_STATE.pendingStatus = null;
@@ -5713,6 +5738,24 @@ function stabilizeDcaOpportunity(candidate) {
     DCA_STATE.pendingStatusSinceAt = 0;
     writePersistentDcaState(now);
     return DCA_STATE.stableResult;
+  }
+
+  // If the committed state is Pause but the fresh calculation no longer has
+  // an active DCA tier, move to Wait immediately. Waiting for the normal
+  // multi-snapshot transition here is what allowed Pause to flash after the
+  // screen had already logically moved to Wait.
+  if (
+    DCA_STATE.stableStatus === "Pause DCA" &&
+    candidateStatus === "Wait for DCA zone"
+  ) {
+    DCA_STATE.stableStatus = candidateStatus;
+    DCA_STATE.stableResult = candidate;
+    DCA_STATE.lastStatusCommitAt = now;
+    DCA_STATE.pendingStatus = null;
+    DCA_STATE.pendingStatusCount = 0;
+    DCA_STATE.pendingStatusSinceAt = 0;
+    writePersistentDcaState(now);
+    return candidate;
   }
 
   // Keep an earned DCA tier while the same lower support remains active.
@@ -6119,14 +6162,14 @@ function buildDcaOpportunity({
     macroConfluence: macro.confluenceLabels,
   };
   const decorateDca = (result) => ({
-    ...stabilizeDcaOpportunity({
+    ...sanitizeDcaPresentation(stabilizeDcaOpportunity({
       ...result,
       presentation: getDcaPresentation(
         result.status,
         result.supportReaction || supportReaction.label,
         result.entryContext || entryContext
       ),
-    }),
+    })),
   });
 
   // A shallow move below the active support is a monitoring state, not a new
@@ -6178,7 +6221,7 @@ function buildDcaOpportunity({
       reclaimActivation: true,
       intro: "Price has reclaimed the tested support. A small tactical DCA tranche is available while the zone is still being tested.",
       action: "A small predefined tranche can be considered. Keep reserve capital available until the reclaim is confirmed and pressure improves.",
-      rationale: `Price returned above support at ${reclaimLevelText} after a live test. The zone is active again, but confirmation is still developing.`,
+      rationale: `Support at ${reclaimLevelText} is being tested after a live reclaim.`,
       watch: "Whether price holds above the support and confirms the reclaim without renewed downside pressure.",
     });
   }
