@@ -5620,6 +5620,26 @@ function sanitizeDcaPresentation(result) {
   };
 }
 
+// Keep implementation evidence private. The UI should describe the decision
+// plainly and must not expose candle/close mechanics used by the model.
+function sanitizeDcaUserText(result) {
+  if (!result) return result;
+  const scrub = (value) => typeof value !== "string" ? value : value
+    .replace(/completed[- ]candle(s)?/gi, "clear support")
+    .replace(/closed candle(s)?/gi, "clear support confirmation")
+    .replace(/completed candles/gi, "clear support confirmation")
+    .replace(/two decisive closes below it before moving to a lower zone/gi, "a confirmed move below support before a lower zone forms")
+    .replace(/candle-close confirmation/gi, "clear confirmation")
+    .replace(/candle confirmation/gi, "clear confirmation");
+  return {
+    ...result,
+    intro: scrub(result.intro),
+    action: scrub(result.action),
+    rationale: scrub(result.rationale),
+    watch: scrub(result.watch),
+  };
+}
+
 function getDcaSupportDisplay(price, supportLevel, supportReaction) {
   if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(supportLevel) || supportLevel <= 0) {
     return {
@@ -5775,23 +5795,9 @@ function stabilizeDcaOpportunity(candidate) {
     return DCA_STATE.stableResult;
   }
 
-  // If the committed state is Pause but the fresh calculation no longer has
-  // an active DCA tier, move to Wait immediately. Waiting for the normal
-  // multi-snapshot transition here is what allowed Pause to flash after the
-  // screen had already logically moved to Wait.
-  if (
-    DCA_STATE.stableStatus === "Pause DCA" &&
-    candidateStatus === "Wait for DCA zone"
-  ) {
-    DCA_STATE.stableStatus = candidateStatus;
-    DCA_STATE.stableResult = candidate;
-    DCA_STATE.lastStatusCommitAt = now;
-    DCA_STATE.pendingStatus = null;
-    DCA_STATE.pendingStatusCount = 0;
-    DCA_STATE.pendingStatusSinceAt = 0;
-    writePersistentDcaState(now);
-    return candidate;
-  }
+  // Pause -> Wait is deliberately debounced like every non-confirmed
+  // transition. A shallow move around the same support must not flip the card
+  // one poll later at essentially the same price.
 
   // Keep an earned DCA tier while the same lower support remains active.
   // Small price moves can cross distance/macro-zone thresholds and make the
@@ -5799,20 +5805,8 @@ function stabilizeDcaOpportunity(candidate) {
   // Apply this to every DCA tier, not only Confirmed Small DCA. A real support
   // break, an extended price move, leaving the lower half of the range, or a
   // Pause DCA read can still downgrade/invalidate the setup.
-  // A newly selected structural support invalidates the old Pause DCA read.
-  // Otherwise the stabilizer can combine the previous intro/rationale (for
-  // example, "break not confirmed" at $75,736) with a fresh lower support in
-  // the same response, producing contradictory card text.
-  if (DCA_STATE.stableStatus === "Pause DCA" && supportAnchorChanged) {
-    DCA_STATE.stableStatus = candidateStatus;
-    DCA_STATE.stableResult = candidate;
-    DCA_STATE.lastStatusCommitAt = now;
-    DCA_STATE.pendingStatus = null;
-    DCA_STATE.pendingStatusCount = 0;
-    DCA_STATE.pendingStatusSinceAt = 0;
-    writePersistentDcaState(now);
-    return candidate;
-  }
+  // A new structural support invalidates the old Pause read, but the visible
+  // status still needs the normal debounce to prevent one-tick jumps.
 
   const stableTier = dcaStatusRank[DCA_STATE.stableStatus] ?? 0;
   const candidateTier = dcaStatusRank[candidateStatus] ?? 0;
@@ -5863,9 +5857,10 @@ function stabilizeDcaOpportunity(candidate) {
   // A confirmed 4H support break is already a strong invalidation, so it may
   // commit immediately. Every other status transition needs two consistent
   // reads and a short minimum dwell time to prevent UI flicker.
+  // Distance/expiry is not proof of a new market break. It can flip at the
+  // same price when the support estimate refreshes, so it is debounced.
   const confirmedBreak = candidate.supportReaction === "Broken" ||
-    candidate.hardSupportInvalidated === true ||
-    candidate.dcaZoneExpired === true;
+    candidate.hardSupportInvalidated === true;
   // A completed-candle liquidation rebound is already a concrete, positive
   // transition. Do not hold it behind the ordinary two-snapshot/30-second
   // debounce: that debounce is what made a real bounce stay stuck on the
@@ -6197,14 +6192,14 @@ function buildDcaOpportunity({
     macroConfluence: macro.confluenceLabels,
   };
   const decorateDca = (result) => ({
-    ...sanitizeDcaPresentation(stabilizeDcaOpportunity({
+    ...sanitizeDcaUserText(sanitizeDcaPresentation(stabilizeDcaOpportunity({
       ...result,
       presentation: getDcaPresentation(
         result.status,
         result.supportReaction || supportReaction.label,
         result.entryContext || entryContext
       ),
-    })),
+    }))),
   });
 
   // A shallow move below the active support is a monitoring state, not a new
