@@ -8293,7 +8293,10 @@ async function getPreviewResponse(user) {
     : 0;
   return {
     active: remainingSeconds > 0,
-    used: metadata.revelix_preview_used === true,
+    // Supabase metadata may arrive as a boolean or as a string after an
+    // older client/update path. Treat both forms as the same permanent state.
+    used: metadata.revelix_preview_used === true ||
+      String(metadata.revelix_preview_used).toLowerCase() === "true",
     expiresAt,
     remainingSeconds,
   };
