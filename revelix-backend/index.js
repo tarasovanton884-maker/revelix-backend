@@ -8203,6 +8203,18 @@ function getSafeOrigin(value) {
 async function findStripeCustomerForUser(user) {
   if (!stripe || !user?.email) return null;
 
+  const preferredCustomerId = typeof user.user_metadata?.stripe_customer_id === "string"
+    ? user.user_metadata.stripe_customer_id
+    : null;
+  if (preferredCustomerId) {
+    try {
+      const preferred = await stripe.customers.retrieve(preferredCustomerId);
+      if (preferred && !preferred.deleted) return preferred;
+    } catch (error) {
+      console.warn("Unable to load preferred Stripe customer:", error.message);
+    }
+  }
+
   const customers = await stripe.customers.list({
     email: user.email,
     limit: 20,
@@ -8221,6 +8233,21 @@ async function findStripeCustomerForUser(user) {
     )) {
       return customer;
     }
+  }
+
+  // Email matching can fail when the user changed their email after checkout.
+  // The Checkout session still carries the authenticated Supabase user ID.
+  try {
+    const sessions = await stripe.checkout.sessions.list({ limit: 100 });
+    const matched = sessions.data.find((checkoutSession) =>
+      checkoutSession.client_reference_id === user.id && checkoutSession.customer
+    );
+    if (matched?.customer) {
+      const customer = await stripe.customers.retrieve(matched.customer);
+      if (customer && !customer.deleted) return customer;
+    }
+  } catch (error) {
+    console.warn("Unable to match Stripe customer by checkout user ID:", error.message);
   }
 
   return customers.data[0] || null;
@@ -8324,16 +8351,43 @@ app.get("/api/billing/subscription-status", async (req, res) => {
     const user = await getAuthenticatedSupabaseUser(req);
     if (!user) return res.status(401).json({ ok: false, error: "Authentication required" });
     const customer = await findStripeCustomerForUser(user);
-    if (!customer) return res.json({ active: false });
+    if (!customer) {
+      return res.json({
+        active: false,
+        trialing: false,
+        trialUsed: false,
+        status: "none",
+      });
+    }
     const subscriptions = await stripe.subscriptions.list({
       customer: customer.id,
       status: "all",
       limit: 20,
     });
-    const active = subscriptions.data.some((subscription) =>
-      ["trialing", "active", "past_due", "unpaid"].includes(subscription.status)
+    const ordered = [...subscriptions.data].sort((a, b) =>
+      Number(b.created || 0) - Number(a.created || 0)
     );
-    return res.json({ active });
+    const current = ordered.find((subscription) =>
+      ["trialing", "active", "past_due", "unpaid", "incomplete"].includes(subscription.status)
+    ) || ordered[0] || null;
+    const trialing = current?.status === "trialing";
+    // Only trialing/active grants access. Billing retry or unpaid must not
+    // leave the user inside the paid app after the trial/payment fails.
+    const active = trialing || current?.status === "active";
+    const trialUsed = ordered.some((subscription) =>
+      Number.isFinite(Number(subscription.trial_start)) ||
+      Number.isFinite(Number(subscription.trial_end)) ||
+      ["trialing", "active", "past_due", "unpaid", "canceled"].includes(subscription.status)
+    );
+    return res.json({
+      active,
+      trialing,
+      trialUsed,
+      status: current?.status || "none",
+      trialEndsAt: current?.trial_end ? new Date(current.trial_end * 1000).toISOString() : null,
+      currentPeriodEnd: current?.current_period_end ? new Date(current.current_period_end * 1000).toISOString() : null,
+      cancelAtPeriodEnd: current?.cancel_at_period_end === true,
+    });
   } catch (error) {
     console.error("Subscription status error", error);
     return res.status(500).json({ ok: false, error: "Unable to read subscription status" });
