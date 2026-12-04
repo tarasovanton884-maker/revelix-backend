@@ -8120,6 +8120,7 @@ app.get("/", (_req, res) => {
       "/api/billing/create-portal-session",
       "/api/billing/preview-status",
       "/api/billing/start-preview",
+      "/api/billing/pause-preview",
       "/api/billing/subscription-status",
       "/api/push/register",
       "/api/push/unregister",
@@ -8288,11 +8289,14 @@ async function getPreviewResponse(user) {
   const metadata = user?.user_metadata || {};
   const expiresAt = metadata.revelix_preview_expires_at || null;
   const expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
+  const savedRemainingSeconds = Number(metadata.revelix_preview_remaining_seconds);
   const remainingSeconds = Number.isFinite(expiresMs)
     ? Math.max(0, Math.ceil((expiresMs - Date.now()) / 1000))
-    : 0;
+    : !expiresAt && Number.isFinite(savedRemainingSeconds)
+      ? Math.max(0, Math.ceil(savedRemainingSeconds))
+      : 0;
   return {
-    active: remainingSeconds > 0,
+    active: Number.isFinite(expiresMs) && remainingSeconds > 0,
     // Supabase metadata may arrive as a boolean or as a string after an
     // older client/update path. Treat both forms as the same permanent state.
     used: metadata.revelix_preview_used === true ||
@@ -8324,16 +8328,18 @@ app.post("/api/billing/start-preview", async (req, res) => {
 
     const current = await getPreviewResponse(user);
     if (current.active) return res.json(current);
-    if (current.used) {
+    if (current.used && current.remainingSeconds <= 0) {
       return res.status(409).json({ ok: false, error: "Preview already used", ...current });
     }
 
     const startedAt = new Date();
-    const expiresAt = new Date(startedAt.getTime() + 10 * 60 * 1000);
+    const remainingSeconds = current.used ? current.remainingSeconds : 10 * 60;
+    const expiresAt = new Date(startedAt.getTime() + remainingSeconds * 1000);
     const metadata = {
       ...(user.user_metadata || {}),
       revelix_preview_used: true,
-      revelix_preview_started_at: startedAt.toISOString(),
+      revelix_preview_started_at: user.user_metadata?.revelix_preview_started_at || startedAt.toISOString(),
+      revelix_preview_remaining_seconds: remainingSeconds,
       revelix_preview_expires_at: expiresAt.toISOString(),
     };
 
@@ -8345,6 +8351,35 @@ app.post("/api/billing/start-preview", async (req, res) => {
   } catch (error) {
     console.error("Start preview error", error);
     return res.status(500).json({ ok: false, error: "Unable to start preview" });
+  }
+});
+
+app.post("/api/billing/pause-preview", async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ ok: false, error: "Supabase is not configured" });
+    }
+
+    const user = await getAuthenticatedSupabaseUser(req);
+    if (!user) return res.status(401).json({ ok: false, error: "Authentication required" });
+
+    const current = await getPreviewResponse(user);
+    if (!current.active) return res.json(current);
+
+    const metadata = {
+      ...(user.user_metadata || {}),
+      revelix_preview_used: true,
+      revelix_preview_remaining_seconds: current.remainingSeconds,
+      revelix_preview_expires_at: null,
+    };
+    const { data: updated, error } = await supabase.auth.admin.updateUserById(user.id, {
+      user_metadata: metadata,
+    });
+    if (error || !updated?.user) throw error || new Error("Unable to pause preview");
+    return res.json(await getPreviewResponse(updated.user));
+  } catch (error) {
+    console.error("Pause preview error", error);
+    return res.status(500).json({ ok: false, error: "Unable to pause preview" });
   }
 });
 
