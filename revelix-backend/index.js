@@ -8222,21 +8222,6 @@ app.get("/api/app-config", (_req, res) => {
   });
 });
 
-// Public Google Ads tag settings. Conversion IDs and labels are public tag
-// configuration; keep the values in the deployment environment so they never
-// need to be hard-coded into the web bundle.
-app.get("/api/marketing/google-ads-config", (_req, res) => {
-  res.set("Cache-Control", "no-store");
-  return res.json({
-    conversionId: process.env.GOOGLE_ADS_CONVERSION_ID || "",
-    labels: {
-      registration: process.env.GOOGLE_ADS_REGISTRATION_LABEL || "",
-      trial: process.env.GOOGLE_ADS_TRIAL_LABEL || "",
-      purchase: process.env.GOOGLE_ADS_PURCHASE_LABEL || "",
-    },
-  });
-});
-
 async function getAuthenticatedSupabaseUser(req) {
   if (!supabase) return null;
   const header = req.get("authorization") || "";
@@ -8247,8 +8232,8 @@ async function getAuthenticatedSupabaseUser(req) {
   return data.user;
 }
 
-// Creates hosted Stripe Checkout for the authenticated Revelix user. The
-// 7-day trial is offered only when this Stripe customer has no trial history.
+// Creates the hosted Stripe Checkout page for the authenticated Revelix user.
+// The card is collected now and the subscription starts after a 7-day trial.
 app.post("/api/billing/create-checkout-session", async (req, res) => {
   try {
     if (!stripe) {
@@ -8260,28 +8245,45 @@ app.post("/api/billing/create-checkout-session", async (req, res) => {
       return res.status(401).json({ ok: false, error: "Authentication required" });
     }
 
-    const existingCustomer = await findStripeCustomerForUser(user);
-    let existingSubscriptions = [];
-    if (existingCustomer) {
-      const listed = await stripe.subscriptions.list({
-        customer: existingCustomer.id,
-        status: "all",
-        limit: 100,
+    // Reuse a Stripe customer explicitly tied to this Supabase user. This
+    // keeps subscription status lookups stable when Checkout returns.
+    let customer = await findStripeCustomerForUser(user);
+    if (!customer) {
+      customer = await stripe.customers.create({
+        email: user.email || undefined,
+        metadata: { supabase_user_id: user.id },
       });
-      existingSubscriptions = listed.data;
-      if (existingSubscriptions.some((subscription) =>
-        ["trialing", "active"].includes(subscription.status)
-      )) {
-        return res.status(409).json({
-          ok: false,
-          error: "A Revelix subscription is already active for this account",
-        });
-      }
+    } else if (customer.metadata?.supabase_user_id !== user.id) {
+      customer = await stripe.customers.update(customer.id, {
+        metadata: { ...customer.metadata, supabase_user_id: user.id },
+      });
     }
-    // Stripe sends null for trial dates on subscriptions that never had a
-    // trial. Number(null) is 0, so Number.isFinite(Number(null)) is unsafe.
-    const trialUsed = existingSubscriptions.some((subscription) =>
-      subscription.trial_start != null || subscription.trial_end != null
+    if (supabase && user.user_metadata?.stripe_customer_id !== customer.id) {
+      const { error: metadataError } = await supabase.auth.admin.updateUserById(user.id, {
+        user_metadata: { ...(user.user_metadata || {}), stripe_customer_id: customer.id },
+      });
+      if (metadataError) console.warn("Unable to save Stripe customer ID:", metadataError.message);
+    }
+
+    const existingSubscriptions = await stripe.subscriptions.list({
+      customer: customer.id,
+      status: "all",
+      limit: 100,
+    });
+    const currentSubscription = existingSubscriptions.data.find((subscription) =>
+      ["trialing", "active"].includes(subscription.status)
+    );
+    if (currentSubscription) {
+      return res.status(409).json({
+        ok: false,
+        error: "A subscription is already active for this account",
+      });
+    }
+    // Stripe sets trial_start only after a trial has actually started. An
+    // incomplete Checkout subscription with null dates must not consume it.
+    const trialAlreadyStarted = existingSubscriptions.data.some((subscription) =>
+      subscription.trial_start != null &&
+      ["trialing", "active", "past_due", "unpaid", "canceled"].includes(subscription.status)
     );
 
     const requestedOrigin = typeof req.body?.origin === "string" ? req.body.origin : "";
@@ -8298,13 +8300,12 @@ app.post("/api/billing/create-checkout-session", async (req, res) => {
       ui_mode: "hosted",
       success_url: successUrl,
       cancel_url: cancelUrl,
-      customer: existingCustomer?.id,
-      customer_email: existingCustomer ? undefined : (user.email || undefined),
+      customer: customer.id,
       client_reference_id: user.id,
       line_items: [{ price: STRIPE_PRICE_ID, quantity: 1 }],
       payment_method_collection: "always",
       subscription_data: {
-        ...(trialUsed ? {} : { trial_period_days: 7 }),
+        ...(trialAlreadyStarted ? {} : { trial_period_days: 7 }),
         metadata: { supabase_user_id: user.id },
       },
       metadata: { supabase_user_id: user.id },
@@ -8324,7 +8325,7 @@ function getSafeOrigin(value) {
 }
 
 async function findStripeCustomerForUser(user) {
-  if (!stripe || !user?.email) return null;
+  if (!stripe || !user?.id) return null;
 
   const preferredCustomerId = typeof user.user_metadata?.stripe_customer_id === "string"
     ? user.user_metadata.stripe_customer_id
@@ -8338,10 +8339,37 @@ async function findStripeCustomerForUser(user) {
     }
   }
 
-  const customers = await stripe.customers.list({
-    email: user.email,
-    limit: 20,
-  });
+  // Search by the stable Supabase user ID before falling back to email.
+  // Stripe customer search is indexed and avoids cross-account email matches.
+  try {
+    const matches = await stripe.customers.search({
+      query: `metadata['supabase_user_id']:'${user.id}'`,
+      limit: 10,
+    });
+    const matchedCustomer = matches.data.find((customer) => !customer.deleted);
+    if (matchedCustomer) return matchedCustomer;
+  } catch (error) {
+    console.warn("Unable to search Stripe customer metadata:", error.message);
+  }
+
+  // Historical Checkout sessions carry the user ID even when the email on
+  // the Stripe customer has since changed. Prefer this exact account match.
+  try {
+    const sessions = await stripe.checkout.sessions.list({ limit: 100 });
+    const matched = sessions.data.find((checkoutSession) =>
+      checkoutSession.client_reference_id === user.id && checkoutSession.customer
+    );
+    if (matched?.customer) {
+      const customer = await stripe.customers.retrieve(matched.customer);
+      if (customer && !customer.deleted) return customer;
+    }
+  } catch (error) {
+    console.warn("Unable to match Stripe customer by checkout user ID:", error.message);
+  }
+
+  const customers = user.email
+    ? await stripe.customers.list({ email: user.email, limit: 20 })
+    : { data: [] };
 
   // Prefer a customer that already has a Revelix subscription. This also
   // handles customers created by Checkout before the portal was connected.
@@ -8356,21 +8384,6 @@ async function findStripeCustomerForUser(user) {
     )) {
       return customer;
     }
-  }
-
-  // Email matching can fail when the user changed their email after checkout.
-  // The Checkout session still carries the authenticated Supabase user ID.
-  try {
-    const sessions = await stripe.checkout.sessions.list({ limit: 100 });
-    const matched = sessions.data.find((checkoutSession) =>
-      checkoutSession.client_reference_id === user.id && checkoutSession.customer
-    );
-    if (matched?.customer) {
-      const customer = await stripe.customers.retrieve(matched.customer);
-      if (customer && !customer.deleted) return customer;
-    }
-  } catch (error) {
-    console.warn("Unable to match Stripe customer by checkout user ID:", error.message);
   }
 
   return customers.data[0] || null;
@@ -8527,15 +8540,21 @@ app.get("/api/billing/subscription-status", async (req, res) => {
     const ordered = [...subscriptions.data].sort((a, b) =>
       Number(b.created || 0) - Number(a.created || 0)
     );
+    // A stray incomplete Checkout must not hide another valid subscription.
     const current = ordered.find((subscription) =>
-      ["trialing", "active", "past_due", "unpaid", "incomplete"].includes(subscription.status)
+      ["trialing", "active"].includes(subscription.status)
+    ) || ordered.find((subscription) =>
+      ["past_due", "unpaid"].includes(subscription.status)
+    ) || ordered.find((subscription) =>
+      subscription.status === "incomplete"
     ) || ordered[0] || null;
     const trialing = current?.status === "trialing";
     // Only trialing/active grants access. Billing retry or unpaid must not
     // leave the user inside the paid app after the trial/payment fails.
     const active = trialing || current?.status === "active";
     const trialUsed = ordered.some((subscription) =>
-      subscription.trial_start != null || subscription.trial_end != null
+      subscription.trial_start != null &&
+      ["trialing", "active", "past_due", "unpaid", "canceled"].includes(subscription.status)
     );
     return res.json({
       active,
