@@ -8374,9 +8374,9 @@ async function findStripeCustomerForUser(user) {
     ? await stripe.customers.list({ email: user.email, limit: 20 })
     : { data: [] };
 
-  // Keep legacy email matching only for unclaimed customers. If Stripe already
-  // records another Supabase user on either the customer or its subscription,
-  // never treat that customer's trial as belonging to this account.
+  // Email alone is not an account identity. Only reuse an unclaimed legacy
+  // customer when it has no subscription history; otherwise an old/deleted
+  // Supabase account could make a genuinely new account inherit its trial.
   for (const customer of customers.data) {
     const customerOwnerId = customer.metadata?.supabase_user_id;
     if (customerOwnerId && customerOwnerId !== user.id) continue;
@@ -8384,7 +8384,7 @@ async function findStripeCustomerForUser(user) {
     const subscriptions = await stripe.subscriptions.list({
       customer: customer.id,
       status: "all",
-      limit: 10,
+      limit: 100,
     });
 
     const subscriptionOwners = subscriptions.data
@@ -8392,17 +8392,18 @@ async function findStripeCustomerForUser(user) {
       .filter(Boolean);
     if (subscriptionOwners.some((ownerId) => ownerId !== user.id)) continue;
 
-    if (subscriptions.data.some((subscription) =>
-      ["trialing", "active", "past_due", "unpaid"].includes(subscription.status)
-    )) {
+    const explicitlyOwnedByUser = customerOwnerId === user.id ||
+      subscriptionOwners.includes(user.id);
+    if (explicitlyOwnedByUser) {
       return customer;
     }
+
+    // Do not infer ownership of any historical Stripe subscription from an
+    // email match. An unclaimed customer with no subscriptions is safe to reuse.
+    if (subscriptions.data.length === 0 && !customerOwnerId) return customer;
   }
 
-  return customers.data.find((customer) =>
-    !customer.metadata?.supabase_user_id ||
-    customer.metadata.supabase_user_id === user.id
-  ) || null;
+  return null;
 }
 
 // Opens Stripe's hosted Customer Portal for a signed-in web user.
