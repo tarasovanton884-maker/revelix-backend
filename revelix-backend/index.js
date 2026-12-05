@@ -8222,6 +8222,21 @@ app.get("/api/app-config", (_req, res) => {
   });
 });
 
+// Public Google Ads tag settings. Conversion IDs and labels are public tag
+// configuration; keep the values in the deployment environment so they never
+// need to be hard-coded into the web bundle.
+app.get("/api/marketing/google-ads-config", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  return res.json({
+    conversionId: process.env.GOOGLE_ADS_CONVERSION_ID || "",
+    labels: {
+      registration: process.env.GOOGLE_ADS_REGISTRATION_LABEL || "",
+      trial: process.env.GOOGLE_ADS_TRIAL_LABEL || "",
+      purchase: process.env.GOOGLE_ADS_PURCHASE_LABEL || "",
+    },
+  });
+});
+
 async function getAuthenticatedSupabaseUser(req) {
   if (!supabase) return null;
   const header = req.get("authorization") || "";
@@ -8232,8 +8247,8 @@ async function getAuthenticatedSupabaseUser(req) {
   return data.user;
 }
 
-// Creates the hosted Stripe Checkout page for the authenticated Revelix user.
-// The card is collected now and the subscription starts after a 7-day trial.
+// Creates hosted Stripe Checkout for the authenticated Revelix user. The
+// 7-day trial is offered only when this Stripe customer has no trial history.
 app.post("/api/billing/create-checkout-session", async (req, res) => {
   try {
     if (!stripe) {
@@ -8244,6 +8259,30 @@ app.post("/api/billing/create-checkout-session", async (req, res) => {
     if (!user) {
       return res.status(401).json({ ok: false, error: "Authentication required" });
     }
+
+    const existingCustomer = await findStripeCustomerForUser(user);
+    let existingSubscriptions = [];
+    if (existingCustomer) {
+      const listed = await stripe.subscriptions.list({
+        customer: existingCustomer.id,
+        status: "all",
+        limit: 100,
+      });
+      existingSubscriptions = listed.data;
+      if (existingSubscriptions.some((subscription) =>
+        ["trialing", "active"].includes(subscription.status)
+      )) {
+        return res.status(409).json({
+          ok: false,
+          error: "A Revelix subscription is already active for this account",
+        });
+      }
+    }
+    // Stripe sends null for trial dates on subscriptions that never had a
+    // trial. Number(null) is 0, so Number.isFinite(Number(null)) is unsafe.
+    const trialUsed = existingSubscriptions.some((subscription) =>
+      subscription.trial_start != null || subscription.trial_end != null
+    );
 
     const requestedOrigin = typeof req.body?.origin === "string" ? req.body.origin : "";
     const safeOrigin = /^https?:\/\//i.test(requestedOrigin)
@@ -8259,12 +8298,13 @@ app.post("/api/billing/create-checkout-session", async (req, res) => {
       ui_mode: "hosted",
       success_url: successUrl,
       cancel_url: cancelUrl,
-      customer_email: user.email || undefined,
+      customer: existingCustomer?.id,
+      customer_email: existingCustomer ? undefined : (user.email || undefined),
       client_reference_id: user.id,
       line_items: [{ price: STRIPE_PRICE_ID, quantity: 1 }],
       payment_method_collection: "always",
       subscription_data: {
-        trial_period_days: 7,
+        ...(trialUsed ? {} : { trial_period_days: 7 }),
         metadata: { supabase_user_id: user.id },
       },
       metadata: { supabase_user_id: user.id },
@@ -8495,9 +8535,7 @@ app.get("/api/billing/subscription-status", async (req, res) => {
     // leave the user inside the paid app after the trial/payment fails.
     const active = trialing || current?.status === "active";
     const trialUsed = ordered.some((subscription) =>
-      Number.isFinite(Number(subscription.trial_start)) ||
-      Number.isFinite(Number(subscription.trial_end)) ||
-      ["trialing", "active", "past_due", "unpaid", "canceled"].includes(subscription.status)
+      subscription.trial_start != null || subscription.trial_end != null
     );
     return res.json({
       active,
