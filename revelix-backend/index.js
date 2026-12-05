@@ -8333,7 +8333,10 @@ async function findStripeCustomerForUser(user) {
   if (preferredCustomerId) {
     try {
       const preferred = await stripe.customers.retrieve(preferredCustomerId);
-      if (preferred && !preferred.deleted) return preferred;
+      const ownerId = preferred?.metadata?.supabase_user_id;
+      if (preferred && !preferred.deleted && (!ownerId || ownerId === user.id)) {
+        return preferred;
+      }
     } catch (error) {
       console.warn("Unable to load preferred Stripe customer:", error.message);
     }
@@ -8371,14 +8374,24 @@ async function findStripeCustomerForUser(user) {
     ? await stripe.customers.list({ email: user.email, limit: 20 })
     : { data: [] };
 
-  // Prefer a customer that already has a Revelix subscription. This also
-  // handles customers created by Checkout before the portal was connected.
+  // Keep legacy email matching only for unclaimed customers. If Stripe already
+  // records another Supabase user on either the customer or its subscription,
+  // never treat that customer's trial as belonging to this account.
   for (const customer of customers.data) {
+    const customerOwnerId = customer.metadata?.supabase_user_id;
+    if (customerOwnerId && customerOwnerId !== user.id) continue;
+
     const subscriptions = await stripe.subscriptions.list({
       customer: customer.id,
       status: "all",
       limit: 10,
     });
+
+    const subscriptionOwners = subscriptions.data
+      .map((subscription) => subscription.metadata?.supabase_user_id)
+      .filter(Boolean);
+    if (subscriptionOwners.some((ownerId) => ownerId !== user.id)) continue;
+
     if (subscriptions.data.some((subscription) =>
       ["trialing", "active", "past_due", "unpaid"].includes(subscription.status)
     )) {
@@ -8386,7 +8399,10 @@ async function findStripeCustomerForUser(user) {
     }
   }
 
-  return customers.data[0] || null;
+  return customers.data.find((customer) =>
+    !customer.metadata?.supabase_user_id ||
+    customer.metadata.supabase_user_id === user.id
+  ) || null;
 }
 
 // Opens Stripe's hosted Customer Portal for a signed-in web user.
