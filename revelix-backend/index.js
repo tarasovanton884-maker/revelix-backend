@@ -7,7 +7,7 @@ const path = require("path");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const BACKEND_BUILD = "v42-dca-reclaim-state-machine";
+const BACKEND_BUILD = "v43-dca-state-safety";
 
 console.log(`[BUILD] ${BACKEND_BUILD}`);
 
@@ -4817,6 +4817,10 @@ const dataHealth = getDataHealth([
     status: fearGreed ? "live" : "missing",
   },
   {
+    name: "h4Klines",
+    status: h4Klines.length >= 6 ? "live" : "missing",
+  },
+  {
     name: "weeklyKlines",
     status: weeklyKlines.length >= 52 ? "live" : "missing",
   },
@@ -5494,7 +5498,13 @@ function getFastSelloffReboundCandidate(h4Klines, price, atr14Pct) {
 }
 
 function getDcaMacroContext(weeklyKlines, price, supportLevel, atr14Pct) {
-  const candles = Array.isArray(weeklyKlines) ? weeklyKlines : [];
+  const sourceCandles = Array.isArray(weeklyKlines) ? weeklyKlines : [];
+  const hasCloseTimes = sourceCandles.some((candle) =>
+    Number.isFinite(number(candle?.[6], null))
+  );
+  const candles = hasCloseTimes
+    ? sourceCandles.filter((candle) => number(candle?.[6], null) <= Date.now())
+    : sourceCandles.slice(0, -1);
   const closes = candles.map((candle) => number(candle[4], null)).filter((value) => Number.isFinite(value) && value > 0);
   const highs = candles.map((candle) => number(candle[2], null)).filter((value) => Number.isFinite(value) && value > 0);
   const lows = candles.map((candle) => number(candle[3], null)).filter((value) => Number.isFinite(value) && value > 0);
@@ -5691,6 +5701,10 @@ function stabilizeDcaOpportunity(candidate) {
   const now = Date.now();
   const candidateStatus = candidate?.status || "Wait for DCA zone";
 
+  // A data outage must stop an entry in the response without overwriting the
+  // last valid in-memory/persisted DCA state. Re-evaluate it when candles return.
+  if (candidate?.dcaDataUnavailable === true) return candidate;
+
   if (!DCA_STATE.stableStatus || !DCA_STATE.stableResult) {
     DCA_STATE.stableStatus = candidateStatus;
     DCA_STATE.stableResult = candidate;
@@ -5700,6 +5714,25 @@ function stabilizeDcaOpportunity(candidate) {
     DCA_STATE.pendingStatusSinceAt = 0;
     writePersistentDcaState(now);
     return DCA_STATE.stableResult;
+  }
+
+  // Never keep an earned tier when the fresh calculation has no active zone.
+  // Otherwise stale Small DCA copy can appear beside a current liquidity-wait
+  // context, and the distance percentage disappears because lowerZone is null.
+  const candidateHasNoActiveZone =
+    candidateStatus === "Wait for DCA zone" &&
+    !candidate?.lowerZone &&
+    candidate?.reclaimActivation !== true &&
+    candidate?.reboundActivation !== true;
+  if (candidateHasNoActiveZone && DCA_STATE.stableStatus !== "Wait for DCA zone") {
+    DCA_STATE.stableStatus = candidateStatus;
+    DCA_STATE.stableResult = candidate;
+    DCA_STATE.lastStatusCommitAt = now;
+    DCA_STATE.pendingStatus = null;
+    DCA_STATE.pendingStatusCount = 0;
+    DCA_STATE.pendingStatusSinceAt = 0;
+    writePersistentDcaState(now);
+    return candidate;
   }
 
   const dcaStatusRank = {
@@ -5793,6 +5826,20 @@ function stabilizeDcaOpportunity(candidate) {
     DCA_STATE.pendingStatusSinceAt = 0;
     writePersistentDcaState(now);
     return DCA_STATE.stableResult;
+  }
+
+  // Pause is a no-entry safety state. Do not keep a stale buy tier visible
+  // through the ordinary transition debounce while support is under pressure
+  // or price has become extended.
+  if (candidateStatus === "Pause DCA") {
+    DCA_STATE.stableStatus = candidateStatus;
+    DCA_STATE.stableResult = candidate;
+    DCA_STATE.lastStatusCommitAt = now;
+    DCA_STATE.pendingStatus = null;
+    DCA_STATE.pendingStatusCount = 0;
+    DCA_STATE.pendingStatusSinceAt = 0;
+    writePersistentDcaState(now);
+    return candidate;
   }
 
   // Pause -> Wait is deliberately debounced like every non-confirmed
@@ -5980,6 +6027,18 @@ function buildDcaOpportunity({
   perf7d,
   perf30d,
 }) {
+  const h4Source = Array.isArray(h4Klines) ? h4Klines : [];
+  const h4HasCloseTimes = h4Source.some((candle) =>
+    Number.isFinite(number(candle?.[6], null))
+  );
+  const validH4Candles = h4Source.filter((candle) =>
+    [candle?.[1], candle?.[2], candle?.[3], candle?.[4]]
+      .every((value) => Number.isFinite(number(value, null)) && number(value, null) > 0)
+  );
+  const completedH4Count = h4HasCloseTimes
+    ? validH4Candles.filter((candle) => number(candle?.[6], null) <= Date.now()).length
+    : Math.max(0, validH4Candles.length - 1);
+  const hasUsableH4History = completedH4Count >= 6;
   const safeAtr = Number.isFinite(atr14Pct) && atr14Pct > 0 ? atr14Pct : 2.5;
   const priorSupportAnchor = Number(
     DCA_STATE.stableSupportLevel ??
@@ -6201,6 +6260,29 @@ function buildDcaOpportunity({
       ),
     }))),
   });
+
+  if (!hasUsableH4History) {
+    // The support reaction cannot be validated, so do not issue a buy tier
+    // from the liquidity fallback alone. Preserve DCA state for recovery.
+    return sanitizeDcaUserText({
+      ...base,
+      lowerZone: null,
+      liquidityZone: null,
+      supportAnchorLevel: undefined,
+      supportDescription: "DCA support will be recalculated when market data is available.",
+      supportDistancePct: null,
+      supportPricePosition: "Data unavailable",
+      supportReaction: "Not active",
+      entryContext: "Market data unavailable",
+      status: "Wait for DCA zone",
+      intro: "Reliable local support data is temporarily unavailable.",
+      action: "No DCA tranche is recommended until 4H market data recovers.",
+      rationale: "The latest support and reaction cannot be validated right now.",
+      watch: "A fresh set of completed market candles.",
+      dcaDataUnavailable: true,
+      presentation: getDcaPresentation("Wait for DCA zone", "Not active", "Market data unavailable"),
+    });
+  }
 
   // A shallow move below the active support is a monitoring state, not a new
   // buy zone and not yet a confirmed break. Keep the old anchor and pause new
